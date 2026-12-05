@@ -1,0 +1,340 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// countingPinger counts calls and treats the addresses in alive as reachable.
+type countingPinger struct {
+	alive map[string]bool
+	calls atomic.Int32
+}
+
+func (c *countingPinger) Ping(_ context.Context, a netip.Addr, _ int, _ time.Duration) bool {
+	c.calls.Add(1)
+	return c.alive[a.String()]
+}
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "subnets.txt")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestReadPresets(t *testing.T) {
+	path := writeFile(t, "# comment\r\n\r\n192.168.1.0/24, Office LAN\r\n  10.0.0.1-5  \n172.16.0.1,Lab, rack 2\n")
+	got, err := readPresets(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []preset{
+		{Target: "192.168.1.0/24", Comment: "Office LAN", key: "192.168.1.1-192.168.1.254"},
+		{Target: "10.0.0.1-5", key: "10.0.0.1-10.0.0.5"},
+		{Target: "172.16.0.1", Comment: "Lab, rack 2", key: "172.16.0.1-172.16.0.1"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d presets, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("preset %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestReadPresetsErrors(t *testing.T) {
+	for content, want := range map[string]string{
+		"10.0.0.0/24\n8.8.8.0/24, DNS\n": "subnets.txt:2: 8.8.8.1 is not a private address",
+		"10.0.0.0/16\n":                  "subnets.txt:1: subnet \"10.0.0.0/16\" is larger than a /24",
+		", no target\n":                  "subnets.txt:1: invalid IP address",
+	} {
+		if _, err := readPresets(writeFile(t, content)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want %q", content, err, want)
+		}
+	}
+	if _, err := readPresets(filepath.Join(t.TempDir(), "missing.txt")); err == nil {
+		t.Error("no error for a missing file")
+	}
+}
+
+// testServer returns a server whose clock the test controls.
+func testServer(t *testing.T, p Pinger, file string, dns bool) (*scanServer, *time.Time) {
+	t.Helper()
+	opts := Options{Count: 1, Timeout: time.Second, Concurrency: 8}
+	if dns {
+		opts.Resolver = fakeResolver{"192.168.1.1": "router.lan."}
+	}
+	s := newScanServer(p, opts, file, 15*time.Minute, io.Discard)
+	now := time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	return s, &now
+}
+
+func get(t *testing.T, h http.Handler, url string) (int, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
+	return rec.Code, rec.Body.String()
+}
+
+func TestPageNoTarget(t *testing.T) {
+	file := writeFile(t, "192.168.1.0/24, Office LAN\n10.0.0.1\n")
+	s, _ := testServer(t, &countingPinger{}, file, true)
+	code, body := get(t, s.routes(), "/")
+	if code != 200 {
+		t.Fatalf("status %d", code)
+	}
+	for _, want := range []string{
+		`<input id="target" name="target" value=""`,
+		`<button type="button" class="toggle" tabindex="-1" aria-label="Show saved subnets" hidden>`,
+		`<ul id="presets" role="listbox" aria-labelledby="target-label" hidden>`,
+		`<li id="preset-0" role="option" data-value="192.168.1.0/24"><span>192.168.1.0/24</span><span class="comment">Office LAN</span></li>`,
+		`<li id="preset-1" role="option" data-value="10.0.0.1"><span>10.0.0.1</span></li>`,
+		`Choose a saved subnet, or enter`,
+		`<script>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<table>") {
+		t.Error("results table shown without a target")
+	}
+}
+
+func TestPageWithoutFileHasNoSuggestions(t *testing.T) {
+	s, _ := testServer(t, &countingPinger{}, "", true)
+	_, body := get(t, s.routes(), "/")
+	if strings.Contains(body, `id="presets"`) || strings.Contains(body, `class="toggle"`) || strings.Contains(body, "<script") {
+		t.Error("suggestion list shown without -file")
+	}
+}
+
+func TestPageReport(t *testing.T) {
+	file := writeFile(t, "192.168.1.0/30, Uplink\n")
+	p := &countingPinger{alive: map[string]bool{"192.168.1.1": true}}
+	s, _ := testServer(t, p, file, true)
+	// Written differently from the preset, but the same addresses.
+	code, body := get(t, s.routes(), "/?target=192.168.1.1-2")
+	if code != 200 {
+		t.Fatalf("status %d: %s", code, body)
+	}
+	for _, want := range []string{
+		`<h2>192.168.1.0/30 <span class="comment">— Uplink</span></h2>`,
+		`<tr class="alive"><td class="dot"><span aria-hidden="true"></span></td><td>alive</td><td>192.168.1.1</td><td>router.lan</td></tr>`,
+		`<tr class="dead"><td class="dot"><span aria-hidden="true"></span></td><td>dead</td><td>192.168.1.2</td><td></td></tr>`,
+		`Scanned 2026-12-05 14:00:00 UTC in 0s · 2 addresses: 1 alive, 1 dead · cached until 14:15 UTC`,
+		`<a href="./?show=alive&amp;target=192.168.1.0%2F30">Alive<span class="count">1</span></a>`,
+		`<input type="hidden" name="target" value="192.168.1.0/30">`,
+		`<th>FQDN</th>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	// The field is left empty after a scan so that every suggestion shows.
+	if !strings.Contains(body, `<input id="target" name="target" value=""`) {
+		t.Error("target field filled after a scan")
+	}
+}
+
+func TestPageAdHocTarget(t *testing.T) {
+	s, _ := testServer(t, &countingPinger{}, "", false)
+	_, body := get(t, s.routes(), "/?target=+10.0.0.1-3+")
+	for _, want := range []string{
+		`<input id="target" name="target" value=""`,
+		`<h2>10.0.0.1-3</h2>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "FQDN") {
+		t.Error("FQDN column shown with DNS disabled")
+	}
+}
+
+func TestPageFilter(t *testing.T) {
+	p := &countingPinger{alive: map[string]bool{"10.0.0.2": true}}
+	s, _ := testServer(t, p, "", false)
+	_, body := get(t, s.routes(), "/?target=10.0.0.1-3&show=dead")
+	if n := strings.Count(body, `<tr class="dead">`); n != 2 || strings.Contains(body, `<tr class="alive">`) {
+		t.Errorf("dead filter: %d dead rows, alive shown: %v", n, strings.Contains(body, `<tr class="alive">`))
+	}
+	if !strings.Contains(body, `class="active" aria-current="page">Dead`) {
+		t.Error("Dead link not marked active")
+	}
+	if !strings.Contains(body, `<input type="hidden" name="show" value="dead">`) {
+		t.Error("refresh form does not keep the filter")
+	}
+	_, body = get(t, s.routes(), "/?target=10.0.0.1&show=alive")
+	if !strings.Contains(body, "No alive addresses") {
+		t.Error("empty filtered view has no message")
+	}
+}
+
+func TestPageInvalidTarget(t *testing.T) {
+	p := &countingPinger{}
+	s, _ := testServer(t, p, "", true)
+	code, body := get(t, s.routes(), "/?target=8.8.8.8")
+	if code != 400 {
+		t.Errorf("status %d, want 400", code)
+	}
+	if !strings.Contains(body, "8.8.8.8 is not a private address") || !strings.Contains(body, `value="8.8.8.8"`) {
+		t.Errorf("error or input missing: %s", body)
+	}
+	if p.calls.Load() != 0 {
+		t.Error("pinged an invalid target")
+	}
+}
+
+func TestPageBadPresetFile(t *testing.T) {
+	file := writeFile(t, "8.8.8.0/24\n")
+	s, _ := testServer(t, &countingPinger{}, file, false)
+	code, body := get(t, s.routes(), "/?target=10.0.0.1")
+	if code != 200 {
+		t.Errorf("status %d", code)
+	}
+	if !strings.Contains(body, "Cannot read the subnet list") || !strings.Contains(body, "<h2>10.0.0.1</h2>") {
+		t.Error("file error not shown, or ad-hoc scan blocked by it")
+	}
+}
+
+func TestCache(t *testing.T) {
+	p := &countingPinger{}
+	s, now := testServer(t, p, "", false)
+	h := s.routes()
+	get(t, h, "/?target=10.0.0.0/30")
+	get(t, h, "/?target=10.0.0.1-2") // same addresses, other notation
+	get(t, h, "/?target=10.0.0.0/30&show=alive")
+	if n := p.calls.Load(); n != 2 {
+		t.Fatalf("%d pings after cached loads, want 2", n)
+	}
+	*now = now.Add(14 * time.Minute)
+	get(t, h, "/?target=10.0.0.0/30")
+	if n := p.calls.Load(); n != 2 {
+		t.Fatalf("rescanned before the TTL: %d pings", n)
+	}
+	*now = now.Add(2 * time.Minute)
+	get(t, h, "/?target=10.0.0.0/30")
+	if n := p.calls.Load(); n != 4 {
+		t.Fatalf("not rescanned after the TTL: %d pings", n)
+	}
+	get(t, h, "/?target=10.0.0.5")
+	if n := p.calls.Load(); n != 5 {
+		t.Fatalf("other target not scanned separately: %d pings", n)
+	}
+}
+
+func TestCacheDisabled(t *testing.T) {
+	p := &countingPinger{}
+	s, _ := testServer(t, p, "", false)
+	s.ttl = 0
+	get(t, s.routes(), "/?target=10.0.0.1")
+	get(t, s.routes(), "/?target=10.0.0.1")
+	if n := p.calls.Load(); n != 2 {
+		t.Errorf("%d pings with caching off, want 2", n)
+	}
+}
+
+func TestCacheEviction(t *testing.T) {
+	s, now := testServer(t, &countingPinger{}, "", false)
+	get(t, s.routes(), "/?target=10.0.0.1")
+	get(t, s.routes(), "/?target=10.0.0.2")
+	*now = now.Add(20 * time.Minute)
+	get(t, s.routes(), "/?target=10.0.0.3")
+	if len(s.cache) != 1 {
+		t.Errorf("%d cache entries after expiry, want 1", len(s.cache))
+	}
+}
+
+func TestRefresh(t *testing.T) {
+	p := &countingPinger{}
+	s, now := testServer(t, p, "", false)
+	h := s.routes()
+	get(t, h, "/?target=10.0.0.1")
+	*now = now.Add(time.Minute) // a refresh arrives after the cached scan
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/refresh", strings.NewReader("target=10.0.0.1&show=dead"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "./?show=dead&target=10.0.0.1" {
+		t.Errorf("status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if n := p.calls.Load(); n != 2 {
+		t.Errorf("%d pings, want a forced rescan", n)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/refresh", strings.NewReader("target=8.8.8.8"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Errorf("invalid refresh target: status %d", rec.Code)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	s, _ := testServer(t, &countingPinger{}, "", false)
+	if code, body := get(t, s.routes(), "/healthz"); code != 200 || body != "ok\n" {
+		t.Errorf("healthz: %d %q", code, body)
+	}
+}
+
+func TestRunServeUsageErrors(t *testing.T) {
+	for _, args := range [][]string{
+		{"-serve", "10.0.0.1"},
+		{"-serve", "-alive"},
+		{"-file", "x.txt", "10.0.0.1"},
+		{"-serve", "-cache-ttl", "-1m"},
+	} {
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), args, &out, &errOut, &fakePinger{}); code != 2 {
+			t.Errorf("%q: exit %d, want 2 (stderr %q)", args, code, errOut.String())
+		}
+	}
+}
+
+func TestRunServeBadFile(t *testing.T) {
+	var out, errOut bytes.Buffer
+	file := writeFile(t, "10.0.0.0/16\n")
+	if code := run(context.Background(), []string{"-serve", "-file", file}, &out, &errOut, &fakePinger{}); code != 1 {
+		t.Errorf("exit %d, want 1", code)
+	}
+	if !strings.Contains(errOut.String(), "subnets.txt:1:") {
+		t.Errorf("stderr %q", errOut.String())
+	}
+}
+
+func TestRunServeShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var errOut bytes.Buffer
+	done := make(chan int)
+	go func() {
+		done <- run(ctx, []string{"-serve", "-listen", "127.0.0.1:0"}, io.Discard, &errOut, &fakePinger{})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit %d, stderr %q", code, errOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down")
+	}
+}

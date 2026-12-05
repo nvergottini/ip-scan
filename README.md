@@ -1,6 +1,6 @@
 # ip-scan
 
-Ping-scans a private IPv4 subnet or address range, of up to 256 addresses (a /24), and lists each address as alive or dead, with its name from reverse DNS.
+Ping-scans a private IPv4 subnet or address range, of up to 256 addresses (a /24), and lists each address as alive or dead, with its name from reverse DNS. It runs as a command-line tool or as a small web server, which can run in a container.
 
 ```
 $ ip-scan 192.168.1.0/24 -alive
@@ -14,7 +14,7 @@ alive   192.168.1.42
 
 ## Install
 
-Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program and this README. Verify downloads against the release's `checksums.txt`:
+Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program, this README and `subnets.sample.txt`. Verify downloads against the release's `checksums.txt`:
 
 ```sh
 sha256sum -c --ignore-missing ip-scan_*_checksums.txt
@@ -96,7 +96,11 @@ Options may appear before or after the target. `--` ends the options.
 | `-no-dns`          | off     | Skip reverse DNS lookups and leave out the FQDN column. |
 | `-alive`           | off     | Show only alive addresses. |
 | `-dead`            | off     | Show only dead addresses. Cannot be combined with `-alive`. |
-| `-version`        |         | Print the version and exit. |
+| `-version`         |         | Print the version and exit. |
+| `-serve`           | off     | Run the [web server](#web-server) instead of scanning a target. |
+| `-listen ADDR`     | `:8080` | Address for `-serve` to listen on. |
+| `-file FILE`       |         | File of saved targets suggested on the web page. Needs `-serve`. |
+| `-cache-ttl D`     | 15m     | How long `-serve` reuses a target's results (`30m`, `1h`). `0` scans on every page load. |
 
 A dead address takes `count × timeout` to scan, which is 2 seconds with the defaults, so a /24 of mostly dead addresses takes about 8 seconds. On a local network, where replies arrive within milliseconds, you can scan faster by lowering the timeout or raising the concurrency:
 
@@ -118,12 +122,64 @@ The table is written to stdout in address order. The summary line goes to stderr
   - Set `NO_COLOR` (or `TERM=dumb`) to turn off color.
   - On Windows, ip-scan turns on color support in the console when it starts. Windows Terminal already has it on. If the console cannot turn it on (consoles older than Windows 10), the output is plain, without color or a progress bar.
 
+## Web server
+
+```sh
+ip-scan -serve -file subnets.txt
+```
+
+This serves a page on port 8080 (change it with `-listen`). The page has:
+
+- One field for the target: an address, subnet or range, with the same rules as on the command line. A rejected target is shown as an error on the page.
+- With `-file`, the field becomes a combo box listing the saved targets with their comments:
+  - Click the field, its arrow, or press the down arrow to open the list.
+  - Typing filters the list by subnet or comment.
+  - Picking a saved target (click, or arrow keys and Enter) scans it right away. A typed target is scanned when you press Enter or **Scan**.
+  - Without JavaScript, the field works on its own and the list is not shown.
+- The results, laid out like the terminal output: a green or red dot per row, with dead rows in gray. Links above the table show all, only alive, or only dead addresses, with counts.
+- A **Refresh** button that scans the target again.
+
+Each line of the file is a target, optionally followed by a comma and a comment that is shown next to it in the list. Blank lines and lines starting with `#` are skipped. See [`subnets.sample.txt`](subnets.sample.txt):
+
+```
+192.168.1.0/24, Home LAN
+192.168.1.1, Router
+10.0.10.1-50, Lab servers
+```
+
+- **Checking the file:** it is read once at startup, and the server does not start if a line is invalid (exit status 1). The file is then re-read on every page load, so edits show up without a restart. If a later edit breaks it, the page shows the error and ad-hoc scans still work.
+- **Caching:** results are cached per target for `-cache-ttl` (15 minutes by default). Targets written differently but covering the same addresses, such as `192.168.1.0/24` and `192.168.1.1-254`, share results.
+- **Scans:** a scan runs while the page loads, so a /24 takes a few seconds. People who load the same target at the same time share one scan, and at most 4 targets are scanned at once.
+- **Other options:** `-count`, `-timeout`, `-concurrency` and `-no-dns` apply to the server's scans. `-alive` and `-dead` do not; use the links on the page instead.
+- **Other endpoints:** `GET /healthz` returns `ok` for liveness checks. Links and redirects are relative, so the server also works behind a reverse proxy under a sub-path.
+
+## Container
+
+The [`Containerfile`](Containerfile) builds a small image (distroless, non-root) that runs the web server with the subnet file at `/data/subnets.txt`:
+
+```sh
+podman build -t ip-scan --build-arg VERSION=v1.2.3 .
+podman run -d --name ip-scan -p 8080:8080 \
+  --sysctl net.ipv4.ping_group_range="0 65535" \
+  -v ./subnets.txt:/data/subnets.txt:ro,Z \
+  ip-scan
+```
+
+Then open http://localhost:8080/.
+
+- **`--sysctl` is required.** The program runs as a non-root user (group 65532), and Podman's default only allows group 0 to send pings. Rootless Podman rejects a range beyond the container's groups, which are usually 0–65535.
+- **Editing the subnet file:** a single-file mount stays attached to the file that was there when the container started. Many editors save by writing a new file and renaming it over the old one. The container then keeps serving the old version until you run `podman restart ip-scan`. Editing in place avoids this, for example `echo "10.0.0.0/24, Office" >> subnets.txt`.
+- **Options:** options after the image name are passed to ip-scan, for example `ip-scan -cache-ttl 30m -no-dns`. To run without a subnet file, add `-file ''`.
+- **Networking:** with Podman's default networking, pings and DNS lookups go out through the host, so the container can scan whatever the host can reach.
+- **Host's own address:** in a scan, the host's own address shows the container's hostname as its FQDN. Set one with `--hostname`.
+- The build runs the tests, and the build argument `VERSION` sets what `-version` reports (otherwise `dev`).
+
 ## Exit status
 
 | Status | Meaning |
 |--------|---------|
 | 0      | The scan completed, whether or not any address was alive. |
-| 1      | No ICMP socket could be opened, or the scan was interrupted. |
+| 1      | No ICMP socket could be opened, the scan was interrupted, the subnet file is invalid, or the web server could not start. |
 | 2      | Invalid options or target. |
 
 ## Releases

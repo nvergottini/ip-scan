@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 )
 
 const usageText = `Usage: ip-scan [options] TARGET
+       ip-scan -serve [-file FILE] [options]
 
 Ping-scans TARGET and lists each address as alive or dead, with its name
 from reverse DNS. TARGET may cover at most 256 addresses (a /24), all
@@ -27,6 +29,11 @@ private (RFC 1918: 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16):
                               addresses are skipped for /30 and larger)
   192.168.1.10-192.168.1.50   range
   192.168.1.10-50             range by last octet
+
+With -serve, ip-scan runs a web server instead: a page with a field for
+scanning any TARGET that, with -file, also suggests saved targets. Each
+line of FILE is a TARGET, optionally followed by a comma and a comment
+shown next to it; blank lines and lines starting with # are skipped.
 
 Options:
 `
@@ -55,6 +62,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	onlyAlive := fs.Bool("alive", false, "show only alive addresses")
 	onlyDead := fs.Bool("dead", false, "show only dead addresses")
 	showVersion := fs.Bool("version", false, "print the version and exit")
+	serveMode := fs.Bool("serve", false, "run a web server instead of scanning TARGET")
+	listen := fs.String("listen", ":8080", "`address` for -serve to listen on")
+	file := fs.String("file", "", "`file` of saved targets suggested on the -serve page, one per line with an optional \", comment\"")
+	cacheTTL := fs.Duration("cache-ttl", 15*time.Minute, "how long -serve reuses a target's results; 0 scans on every page load")
 
 	pos, err := parseInterspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -72,9 +83,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 		return 2
 	}
 	switch {
-	case len(pos) != 1:
+	case *serveMode && len(pos) > 0:
+		return usageErr("-serve takes no TARGET; enter targets on the web page")
+	case *serveMode && (*onlyAlive || *onlyDead):
+		return usageErr("-alive and -dead do not apply to -serve; the web page has its own filter")
+	case !*serveMode && *file != "":
+		return usageErr("-file needs -serve")
+	case !*serveMode && len(pos) != 1:
 		fs.Usage()
 		return 2
+	case *cacheTTL < 0:
+		return usageErr("-cache-ttl cannot be negative")
 	case *count < 1:
 		return usageErr("-count must be at least 1")
 	case timeout <= 0:
@@ -84,8 +103,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	case *onlyAlive && *onlyDead:
 		return usageErr("-alive and -dead cannot be used together")
 	}
-	addrs, err := parseTargets(pos[0])
-	if err != nil {
+	var addrs []netip.Addr
+	if *serveMode {
+		// Check the preset file now so that mistakes show up at startup.
+		// The page re-reads it on every load.
+		if *file != "" {
+			if _, err := readPresets(*file); err != nil {
+				fmt.Fprintf(stderr, "ip-scan: %v\n", err)
+				return 1
+			}
+		}
+	} else if addrs, err = parseTargets(pos[0]); err != nil {
 		return usageErr("%v", err)
 	}
 
@@ -100,6 +128,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	opts := Options{Count: *count, Timeout: time.Duration(timeout), Concurrency: *concurrency}
 	if !*noDNS {
 		opts.Resolver = net.DefaultResolver
+	}
+	if *serveMode {
+		s := newScanServer(p, opts, *file, *cacheTTL, stderr)
+		if err := serve(ctx, *listen, s); err != nil {
+			fmt.Fprintf(stderr, "ip-scan: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	if *onlyAlive || *onlyDead {
 		opts.Show = func(alive bool) bool { return alive == *onlyAlive }
