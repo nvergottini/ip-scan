@@ -9,7 +9,7 @@ alive   192.168.1.1    router.lan
 alive   192.168.1.20   nas.lan
 alive   192.168.1.42
 
-254 addresses scanned in 4.1s: 3 alive, 251 dead
+254 addresses scanned in 8.1s: 3 alive, 251 dead
 ```
 
 ## Install
@@ -80,17 +80,19 @@ Options may appear before or after the target. `--` ends the options.
 | Option             | Default | Description |
 |--------------------|---------|-------------|
 | `-count N`         | 2       | Ping attempts per address. An address is alive as soon as one reply arrives. |
-| `-timeout T`       | 2s      | How long to wait for each reply, in seconds (`2`, `1.5`) or as a duration (`500ms`). |
-| `-concurrency N`   | 20      | How many addresses are pinged at once. |
+| `-timeout T`       | 1s      | How long to wait for each reply, in seconds (`2`, `1.5`) or as a duration (`500ms`). |
+| `-concurrency N`   | 64      | How many addresses are pinged at once. |
 | `-no-dns`          | off     | Skip reverse DNS lookups and leave out the FQDN column. |
 | `-alive`           | off     | Show only alive addresses. |
 | `-dead`            | off     | Show only dead addresses. Cannot be combined with `-alive`. |
 
-A dead address takes `count × timeout` to scan, which is 4 seconds with the defaults. To scan faster, lower the timeout or raise the concurrency:
+A dead address takes `count × timeout` to scan, which is 2 seconds with the defaults, so a /24 of mostly dead addresses takes about 8 seconds. On a local network, where replies arrive within milliseconds, you can scan faster by lowering the timeout or raising the concurrency:
 
 ```sh
-ip-scan -count 1 -timeout 500ms -concurrency 64 10.0.0.0/24
+ip-scan -timeout 500ms -concurrency 256 192.168.1.0/24   # about 1 second
 ```
+
+Over a VPN or other slow link, raise the timeout instead (`-timeout 2`) so that slow replies are not counted as dead. Very high concurrency also means that many reverse DNS lookups at once; if FQDNs go missing, lower it or use `-no-dns`.
 
 ## Output
 

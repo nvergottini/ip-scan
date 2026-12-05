@@ -161,13 +161,16 @@ func TestRun(t *testing.T) {
 }
 
 func TestRunDefaults(t *testing.T) {
-	p := &fakePinger{}
+	p := &fakePinger{delay: 20 * time.Millisecond}
 	var out, errOut bytes.Buffer
-	if code := run(context.Background(), []string{"-no-dns", "10.1.1.1"}, &out, &errOut, p); code != 0 {
+	if code := run(context.Background(), []string{"-no-dns", "10.1.1.0/24"}, &out, &errOut, p); code != 0 {
 		t.Fatalf("exit %d, stderr: %s", code, errOut.String())
 	}
-	if p.count != 2 || p.timeout != 2*time.Second {
-		t.Errorf("defaults: count %d timeout %v, want 2 and 2s", p.count, p.timeout)
+	if p.count != 2 || p.timeout != time.Second {
+		t.Errorf("defaults: count %d timeout %v, want 2 and 1s", p.count, p.timeout)
+	}
+	if peak := p.peak.Load(); peak != 64 {
+		t.Errorf("default concurrency: peak %d, want 64", peak)
 	}
 }
 
