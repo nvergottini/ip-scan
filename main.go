@@ -27,6 +27,9 @@ private (RFC 1918: 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16):
   192.168.1.10                single address
   192.168.1.0/24              subnet (/24 to /32; network and broadcast
                               addresses are skipped for /30 and larger)
+  192.168.1.0/22              the /24 holding the address, in a larger
+                              network: .0 and .255 are scanned unless they
+                              are that network's network or broadcast
   192.168.1.10-192.168.1.50   range
   192.168.1.10-50             range by last octet
 

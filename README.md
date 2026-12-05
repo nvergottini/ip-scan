@@ -78,13 +78,15 @@ Options may appear before or after the target. `--` ends the options.
 |------------------------------|-----------------------------|------------------------------|
 | Single address               | `192.168.1.10`              | 1                            |
 | Subnet, /24 to /32           | `192.168.1.0/24`            | 254 (see below)              |
+| /24 of a larger network      | `192.168.1.0/22`            | 255 or 256 (see below)       |
 | Range                        | `192.168.1.10-192.168.1.50` | 41                           |
 | Range by last octet          | `192.168.1.10-50`           | 41                           |
 
 - For subnets of /30 and larger, the network and broadcast addresses are skipped. A /31 or /32 includes every address.
+- When the network is larger than a /24, write it with its real prefix length, the way `ip addr` shows an interface address. ip-scan scans the /24 that contains the address and skips only the whole network's network and broadcast addresses, so `.0` and `.255` are scanned when they are ordinary hosts. In the network `192.168.0.0/22`, `192.168.1.0/22` scans all 256 addresses from 192.168.1.0 to 192.168.1.255, `192.168.0.0/22` skips 192.168.0.0, and `192.168.3.0/22` skips 192.168.3.255. The whole network must be private.
 - A range may cross a /24 boundary as long as it has no more than 256 addresses.
 - Every address must be private, in one of the [RFC 1918](https://www.rfc-editor.org/rfc/rfc1918) blocks: `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`. Public addresses, loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`) and carrier-grade NAT (`100.64.0.0/10`) addresses are rejected, and so is a range that runs past the end of a private block.
-- Larger targets and IPv6 addresses are rejected.
+- Ranges of more than 256 addresses and IPv6 addresses are rejected.
 
 ### Options
 

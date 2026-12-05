@@ -59,7 +59,7 @@ func TestReadPresets(t *testing.T) {
 func TestReadPresetsErrors(t *testing.T) {
 	for content, want := range map[string]string{
 		"10.0.0.0/24\n8.8.8.0/24, DNS\n": "subnets.txt:2: 8.8.8.1 is not a private address",
-		"10.0.0.0/16\n":                  "subnets.txt:1: subnet \"10.0.0.0/16\" is larger than a /24",
+		"10.0.0.0/33\n":                  "subnets.txt:1: invalid subnet \"10.0.0.0/33\"",
 		", no target\n":                  "subnets.txt:1: invalid IP address",
 	} {
 		if _, err := readPresets(writeFile(t, content)); err == nil || !strings.Contains(err.Error(), want) {
@@ -311,7 +311,7 @@ func TestRunServeUsageErrors(t *testing.T) {
 
 func TestRunServeBadFile(t *testing.T) {
 	var out, errOut bytes.Buffer
-	file := writeFile(t, "10.0.0.0/16\n")
+	file := writeFile(t, "10.0.0.0/33\n")
 	if code := run(context.Background(), []string{"-serve", "-file", file}, &out, &errOut, &fakePinger{}); code != 1 {
 		t.Errorf("exit %d, want 1", code)
 	}

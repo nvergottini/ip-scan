@@ -1,8 +1,9 @@
 # Saved targets for the ip-scan web page (-serve -file subnets.txt).
 # One target per line: a subnet (/24 or smaller), a range, or an address,
-# all private (RFC 1918). Text after the first comma is a comment shown in
-# the page's list of saved targets. Blank lines and lines starting with #
-# are skipped.
+# all private (RFC 1918). For a network larger than a /24, give its real
+# prefix length: 10.1.1.0/22 scans 10.1.1.0-255, including .0 and .255.
+# Text after the first comma is a comment shown in the page's list of
+# saved targets. Blank lines and lines starting with # are skipped.
 
 192.168.1.0/24, Home LAN
 192.168.68.0/24, TP-Link Deco default
@@ -10,3 +11,4 @@
 10.0.0.0/24, Office
 10.0.10.1-50, Lab servers
 172.16.0.0/26
+10.1.1.0/22, Warehouse (one /24 of a /22)
