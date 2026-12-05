@@ -14,13 +14,23 @@ alive   192.168.1.42
 
 ## Install
 
-Requires Go 1.27 or later.
+Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program and this README. Verify downloads against the release's `checksums.txt`:
+
+```sh
+sha256sum -c --ignore-missing ip-scan_*_checksums.txt
+```
+
+The binaries are not signed. On macOS, if a downloaded binary is blocked, remove the quarantine flag with `xattr -d com.apple.quarantine ip-scan`.
+
+Or, with Go 1.27 or later:
 
 ```sh
 go install github.com/nvergottini/ip-scan@latest
 ```
 
-This puts `ip-scan` in `$(go env GOPATH)/bin` (usually `~/go/bin`), which should be on your `PATH`. On Linux, grant ping permission to that copy of the binary if needed (see [Permissions](#permissions)).
+This puts `ip-scan` in `$(go env GOPATH)/bin` (usually `~/go/bin`), which should be on your `PATH`.
+
+Either way, on Linux you may need to grant ping permission to the installed binary (see [Permissions](#permissions)).
 
 To build from a clone instead:
 
@@ -85,6 +95,7 @@ Options may appear before or after the target. `--` ends the options.
 | `-no-dns`          | off     | Skip reverse DNS lookups and leave out the FQDN column. |
 | `-alive`           | off     | Show only alive addresses. |
 | `-dead`            | off     | Show only dead addresses. Cannot be combined with `-alive`. |
+| `-version`        |         | Print the version and exit. |
 
 A dead address takes `count × timeout` to scan, which is 2 seconds with the defaults, so a /24 of mostly dead addresses takes about 8 seconds. On a local network, where replies arrive within milliseconds, you can scan faster by lowering the timeout or raising the concurrency:
 
@@ -113,6 +124,12 @@ The table is written to stdout in address order. The summary line goes to stderr
 | 0      | The scan completed, whether or not any address was alive. |
 | 1      | No ICMP socket could be opened, or the scan was interrupted. |
 | 2      | Invalid options or target. |
+
+## Releases
+
+Publishing a GitHub release runs [`.github/workflows/release.yml`](.github/workflows/release.yml). It runs the tests, builds static binaries for six platforms from the release's tag (with the tag as the `-version`), and attaches them to the release with a checksums file. To rebuild an existing release, run the **Release** workflow manually from the Actions tab and enter its tag; existing files are replaced.
+
+A build without a release tag reports the version Go recorded: the module version for `go install ...@v1.2.3`, or a pseudo-version with the git commit for a build from a clone.
 
 ## Development
 

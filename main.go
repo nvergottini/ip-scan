@@ -53,6 +53,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	noDNS := fs.Bool("no-dns", false, "skip reverse DNS lookups")
 	onlyAlive := fs.Bool("alive", false, "show only alive addresses")
 	onlyDead := fs.Bool("dead", false, "show only dead addresses")
+	showVersion := fs.Bool("version", false, "print the version and exit")
 
 	pos, err := parseInterspersed(fs, args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -60,6 +61,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	}
 	if err != nil {
 		return 2
+	}
+	if *showVersion {
+		fmt.Fprintln(stdout, "ip-scan", versionString())
+		return 0
 	}
 	usageErr := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, "ip-scan: "+format+"\n", a...)

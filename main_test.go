@@ -442,3 +442,14 @@ func TestPermissionHint(t *testing.T) {
 		}
 	}
 }
+
+func TestRunVersion(t *testing.T) {
+	old := version
+	defer func() { version = old }()
+	version = "v1.2.3"
+	var out, errOut bytes.Buffer
+	// -version needs no target and is not a usage error.
+	if code := run(context.Background(), []string{"-version"}, &out, &errOut, &fakePinger{}); code != 0 || out.String() != "ip-scan v1.2.3\n" {
+		t.Errorf("exit %d, output %q, stderr %q", code, out.String(), errOut.String())
+	}
+}
