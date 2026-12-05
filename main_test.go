@@ -40,6 +40,23 @@ func TestParseTargets(t *testing.T) {
 		{in: "::1", wantErr: "only IPv4"},
 		{in: "fe80::/120", wantErr: "only IPv4"},
 		{in: "host.example", wantErr: "invalid IP address"},
+		// Only RFC 1918 addresses, at the edges of each block.
+		{in: "172.16.0.0/24", n: 254, first: "172.16.0.1", last: "172.16.0.254"},
+		{in: "172.31.255.0/24", n: 254, first: "172.31.255.1", last: "172.31.255.254"},
+		{in: "10.255.255.255", n: 1, first: "10.255.255.255", last: "10.255.255.255"},
+		{in: "192.168.255.200-255", n: 56, first: "192.168.255.200", last: "192.168.255.255"},
+		{in: "8.8.8.8", wantErr: "8.8.8.8 is not a private address"},
+		{in: "127.0.0.1", wantErr: "not a private address"},
+		{in: "169.254.1.0/24", wantErr: "not a private address"},
+		{in: "100.64.0.0/24", wantErr: "not a private address"},
+		{in: "172.15.255.0/24", wantErr: "172.15.255.1 is not a private address"},
+		{in: "172.32.0.0/24", wantErr: "not a private address"},
+		{in: "11.0.0.1", wantErr: "not a private address"},
+		{in: "192.169.0.1-10", wantErr: "not a private address"},
+		// Ranges that start inside a block and run past its end.
+		{in: "10.255.255.200-11.0.0.10", wantErr: "11.0.0.0 is not a private address"},
+		{in: "172.31.255.250-172.32.0.5", wantErr: "172.32.0.0 is not a private address"},
+		{in: "192.167.255.250-192.168.0.5", wantErr: "192.167.255.250 is not a private address"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {

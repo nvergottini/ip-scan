@@ -19,7 +19,8 @@ import (
 const usageText = `Usage: ip-scan [options] TARGET
 
 Ping-scans TARGET and lists each address as alive or dead, with its name
-from reverse DNS. TARGET may cover at most 256 addresses (a /24):
+from reverse DNS. TARGET may cover at most 256 addresses (a /24), all
+private (RFC 1918: 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16):
 
   192.168.1.10                single address
   192.168.1.0/24              subnet (/24 to /32; network and broadcast

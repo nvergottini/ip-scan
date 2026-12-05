@@ -21,21 +21,48 @@ const maxAddresses = 256
 //	192.168.1.10-50           range by last octet
 //
 // For subnets of /30 and larger the network and broadcast addresses are
-// left out; /31 and /32 keep every address.
+// left out; /31 and /32 keep every address. Every address must be private
+// (RFC 1918).
 func parseTargets(s string) ([]netip.Addr, error) {
 	s = strings.TrimSpace(s)
+	var addrs []netip.Addr
+	var err error
 	switch {
 	case strings.Contains(s, "/"):
-		return parseCIDR(s)
+		addrs, err = parseCIDR(s)
 	case strings.Contains(s, "-"):
-		return parseRange(s)
+		addrs, err = parseRange(s)
 	default:
-		a, err := parseIPv4(s)
-		if err != nil {
-			return nil, err
-		}
-		return []netip.Addr{a}, nil
+		var a netip.Addr
+		a, err = parseIPv4(s)
+		addrs = []netip.Addr{a}
 	}
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range addrs {
+		if !isRFC1918(a) {
+			return nil, fmt.Errorf("%s is not a private address; only 10.0.0.0/8, "+
+				"172.16.0.0/12 and 192.168.0.0/16 (RFC 1918) can be scanned", a)
+		}
+	}
+	return addrs, nil
+}
+
+// rfc1918 lists the private IPv4 address blocks from RFC 1918.
+var rfc1918 = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+}
+
+func isRFC1918(a netip.Addr) bool {
+	for _, p := range rfc1918 {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCIDR(s string) ([]netip.Addr, error) {

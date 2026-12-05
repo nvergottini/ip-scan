@@ -1,6 +1,6 @@
 # ip-scan
 
-Ping-scans an IPv4 subnet or address range, of up to 256 addresses (a /24), and lists each address as alive or dead, with its name from reverse DNS.
+Ping-scans a private IPv4 subnet or address range, of up to 256 addresses (a /24), and lists each address as alive or dead, with its name from reverse DNS.
 
 ```
 $ ip-scan 192.168.1.0/24 -alive
@@ -83,6 +83,7 @@ Options may appear before or after the target. `--` ends the options.
 
 - For subnets of /30 and larger, the network and broadcast addresses are skipped. A /31 or /32 includes every address.
 - A range may cross a /24 boundary as long as it has no more than 256 addresses.
+- Every address must be private, in one of the [RFC 1918](https://www.rfc-editor.org/rfc/rfc1918) blocks: `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`. Public addresses, loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`) and carrier-grade NAT (`100.64.0.0/10`) addresses are rejected, and so is a range that runs past the end of a private block.
 - Larger targets and IPv6 addresses are rejected.
 
 ### Options
