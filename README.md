@@ -12,9 +12,17 @@ alive   192.168.1.42
 254 addresses scanned in 4.1s: 3 alive, 251 dead
 ```
 
-## Build
+## Install
 
 Requires Go 1.27 or later.
+
+```sh
+go install github.com/nvergottini/ip-scan@latest
+```
+
+This puts `ip-scan` in `$(go env GOPATH)/bin` (usually `~/go/bin`), which should be on your `PATH`. On Linux, grant ping permission to that copy of the binary if needed (see [Permissions](#permissions)).
+
+To build from a clone instead:
 
 ```sh
 go build -o ip-scan .
