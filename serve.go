@@ -14,9 +14,17 @@ import (
 	"time"
 )
 
-// maxConcurrentScans limits how many targets the server scans at once; each
-// scan already pings up to -concurrency addresses in parallel.
-const maxConcurrentScans = 4
+const (
+	// maxConcurrentScans limits how many targets the server scans at once;
+	// each scan already pings up to -concurrency addresses in parallel.
+	maxConcurrentScans = 4
+	// maxQueuedScans limits how many scans may wait for a free slot. Beyond
+	// that, requests are turned away with 503 rather than piling up.
+	maxQueuedScans = 16
+)
+
+// errBusy means the scan queue is full.
+var errBusy = errors.New("the server is busy with other scans; try again in a minute")
 
 // scanServer serves the web page. Results are cached per target for ttl. The
 // preset file is re-read on every page load, so edits show up without a
@@ -29,9 +37,10 @@ type scanServer struct {
 	logw   io.Writer
 	now    func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]*cacheEntry // by targetKey
-	sem   chan struct{}          // limits simultaneous scans
+	mu     sync.Mutex
+	cache  map[string]*cacheEntry // by targetKey
+	queued int                    // scans waiting for a slot in sem
+	sem    chan struct{}          // limits simultaneous scans
 }
 
 func newScanServer(p Pinger, opts Options, file string, ttl time.Duration, logw io.Writer) *scanServer {
@@ -43,9 +52,34 @@ func newScanServer(p Pinger, opts Options, file string, ttl time.Duration, logw 
 }
 
 type cacheEntry struct {
-	mu   sync.Mutex // held while scanning, so requests for one target share a scan
+	// lk is held while scanning, so requests for one target share a scan.
+	// It is a channel rather than a mutex so that waiting can be abandoned.
+	lk   chan struct{}
 	snap *snapshot
 }
+
+func newCacheEntry() *cacheEntry { return &cacheEntry{lk: make(chan struct{}, 1)} }
+
+// lock waits for the entry until ctx is done.
+func (e *cacheEntry) lock(ctx context.Context) error {
+	select {
+	case e.lk <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *cacheEntry) tryLock() bool {
+	select {
+	case e.lk <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *cacheEntry) unlock() { <-e.lk }
 
 // snapshot is one complete scan of a target.
 type snapshot struct {
@@ -57,7 +91,11 @@ type snapshot struct {
 // current returns scan results for addrs, from the cache if they are fresh.
 // With force it scans again, unless another request finished a scan of the
 // same target after this one arrived (two people pressing "Refresh" at once).
-func (s *scanServer) current(ctx context.Context, target string, addrs []netip.Addr, force bool) *snapshot {
+//
+// It returns errBusy when a scan is needed but the queue is full, and ctx's
+// error when the client goes away before the scan starts. Once started, a
+// scan runs to the end regardless.
+func (s *scanServer) current(ctx context.Context, target string, addrs []netip.Addr, force bool) (*snapshot, error) {
 	arrived := s.now()
 	key := targetKey(addrs)
 
@@ -65,23 +103,27 @@ func (s *scanServer) current(ctx context.Context, target string, addrs []netip.A
 	s.evictLocked(arrived)
 	e := s.cache[key]
 	if e == nil {
-		e = &cacheEntry{}
+		e = newCacheEntry()
 		s.cache[key] = e
 	}
 	s.mu.Unlock()
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if err := e.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer e.unlock()
 	if c := e.snap; c != nil {
 		if force && !c.scanned.Before(arrived) {
-			return c
+			return c, nil
 		}
 		if !force && s.fresh(c, s.now()) {
-			return c
+			return c, nil
 		}
 	}
 
-	s.sem <- struct{}{}
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
 	defer func() { <-s.sem }()
 	// Not tied to the request: if the browser gives up, the scan still
 	// finishes and fills the cache for the next request.
@@ -90,7 +132,35 @@ func (s *scanServer) current(ctx context.Context, target string, addrs []netip.A
 	e.snap = &snapshot{results: results, scanned: start, took: s.now().Sub(start)}
 	fmt.Fprintf(s.logw, "ip-scan: scanned %s (%d addresses, %d alive) in %s\n",
 		target, len(results), countAlive(results), e.snap.took.Round(100*time.Millisecond))
-	return e.snap
+	return e.snap, nil
+}
+
+// acquire takes a scan slot, waiting in the queue if all are in use. It
+// gives up with errBusy if the queue is full, or when ctx is done.
+func (s *scanServer) acquire(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	default:
+	}
+	s.mu.Lock()
+	if s.queued >= maxQueuedScans {
+		s.mu.Unlock()
+		return errBusy
+	}
+	s.queued++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.queued--
+		s.mu.Unlock()
+	}()
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *scanServer) fresh(c *snapshot, now time.Time) bool {
@@ -101,13 +171,13 @@ func (s *scanServer) fresh(c *snapshot, now time.Time) bool {
 // ad-hoc scans do not accumulate. Entries being scanned are left alone.
 func (s *scanServer) evictLocked(now time.Time) {
 	for key, e := range s.cache {
-		if !e.mu.TryLock() {
+		if !e.tryLock() {
 			continue
 		}
 		if e.snap == nil || !s.fresh(e.snap, now) {
 			delete(s.cache, key)
 		}
-		e.mu.Unlock()
+		e.unlock()
 	}
 }
 
@@ -164,9 +234,15 @@ func pageURL(target, show string) string {
 
 func (s *scanServer) handlePage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	target := strings.TrimSpace(q.Get("target"))
-	show := parseShow(q.Get("show"))
+	page, status, ok := s.pageFor(r.Context(), strings.TrimSpace(q.Get("target")), parseShow(q.Get("show")))
+	if ok {
+		s.writePage(w, page, status)
+	}
+}
 
+// pageFor builds the page for target, scanning it if the cache has no fresh
+// results. It returns false if the client went away while waiting.
+func (s *scanServer) pageFor(ctx context.Context, target, show string) (pageData, int, bool) {
 	var page pageData
 	var presets []preset
 	if s.file != "" {
@@ -202,10 +278,24 @@ func (s *scanServer) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if addrs != nil {
-		snap := s.current(r.Context(), target, addrs, false)
-		page.Report = s.report(target, selected, show, snap)
+		snap, err := s.current(ctx, target, addrs, false)
+		switch {
+		case err == nil:
+			page.Report = s.report(target, selected, show, snap)
+		case errors.Is(err, errBusy):
+			page.Error = busyMessage
+			page.Input = target
+			status = http.StatusServiceUnavailable
+		default:
+			return page, 0, false
+		}
 	}
+	return page, status, true
+}
 
+const busyMessage = "The server is busy with other scans. Try again in a minute."
+
+func (s *scanServer) writePage(w http.ResponseWriter, page pageData, status int) {
 	var buf bytes.Buffer
 	if err := pageTmpl.Execute(&buf, page); err != nil {
 		fmt.Fprintf(s.logw, "ip-scan: rendering page: %v\n", err)
@@ -214,6 +304,9 @@ func (s *scanServer) handlePage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "60")
+	}
 	w.WriteHeader(status)
 	w.Write(buf.Bytes())
 }
@@ -252,7 +345,8 @@ func (s *scanServer) report(target string, p *preset, show string, snap *snapsho
 }
 
 // handleRefresh scans the target again, ignoring the cache, then sends the
-// browser back to its page.
+// browser back to its page. If the server is too busy, it shows the page
+// with the results it has and a message instead.
 func (s *scanServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -265,7 +359,20 @@ func (s *scanServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.current(r.Context(), target, addrs, true)
+	switch _, err := s.current(r.Context(), target, addrs, true); {
+	case errors.Is(err, errBusy):
+		page, status, ok := s.pageFor(r.Context(), target, show)
+		if !ok {
+			return
+		}
+		if page.Error == "" {
+			page.Error, status = busyMessage, http.StatusServiceUnavailable
+		}
+		s.writePage(w, page, status)
+		return
+	case err != nil:
+		return // the client went away
+	}
 	w.Header().Set("Location", pageURL(target, show))
 	w.WriteHeader(http.StatusSeeOther)
 }

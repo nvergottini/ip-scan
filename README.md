@@ -151,7 +151,8 @@ Each line of the file is a target, optionally followed by a comma and a comment 
 
 - **Checking the file:** it is read once at startup, and the server does not start if a line is invalid (exit status 1). The file is then re-read on every page load, so edits show up without a restart. If a later edit breaks it, the page shows the error and ad-hoc scans still work.
 - **Caching:** results are cached per target for `-cache-ttl` (15 minutes by default). Targets written differently but covering the same addresses, such as `192.168.1.0/24` and `192.168.1.1-254`, share results.
-- **Scans:** a scan runs while the page loads, so a /24 takes a few seconds. People who load the same target at the same time share one scan, and at most 4 targets are scanned at once.
+- **Scans:** a scan runs while the page loads, so a /24 takes a few seconds. People who load the same target at the same time share one scan, and at most 4 targets are scanned at once. Up to 16 more scans wait for a free slot; beyond that the page says the server is busy (HTTP 503 with `Retry-After`). A request that is still waiting when its browser gives up is dropped without scanning, but a scan that has started always finishes and fills the cache.
+- **Access:** the server has no login of its own, and anyone who can reach it can map the private networks it can reach. Put it behind an authenticating reverse proxy such as [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/), or keep it on a trusted network.
 - **Other options:** `-count`, `-timeout`, `-concurrency` and `-no-dns` apply to the server's scans. `-alive` and `-dead` do not; use the links on the page instead.
 - **Other endpoints:** `GET /healthz` returns `ok` for liveness checks. Links and redirects are relative, so the server also works behind a reverse proxy under a sub-path.
 

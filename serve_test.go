@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -336,5 +339,159 @@ func TestRunServeShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not shut down")
+	}
+}
+
+// blockingPinger holds every ping until release is closed, except for the
+// addresses in free, which answer at once.
+type blockingPinger struct {
+	free    map[string]bool
+	release chan struct{}
+	mu      sync.Mutex
+	pinged  []string
+}
+
+func (b *blockingPinger) Ping(_ context.Context, a netip.Addr, _ int, _ time.Duration) bool {
+	b.mu.Lock()
+	b.pinged = append(b.pinged, a.String())
+	b.mu.Unlock()
+	if !b.free[a.String()] {
+		<-b.release
+	}
+	return true
+}
+
+func (b *blockingPinger) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.pinged)
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func (s *scanServer) queuedScans() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queued
+}
+
+// fillScanSlots starts maxConcurrentScans scans that block, then queues
+// queue more, and returns a channel that gets each request's status.
+func fillScanSlots(t *testing.T, s *scanServer, p *blockingPinger, queue int) chan int {
+	t.Helper()
+	h := s.routes()
+	before := p.count()
+	codes := make(chan int, maxConcurrentScans+queue)
+	for i := range maxConcurrentScans + queue {
+		go func() {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", fmt.Sprintf("/?target=10.0.1.%d", i+1), nil))
+			codes <- rec.Code
+		}()
+		if i == maxConcurrentScans-1 {
+			waitFor(t, "scans to start", func() bool { return p.count() == before+maxConcurrentScans })
+		}
+	}
+	waitFor(t, "scans to queue", func() bool { return s.queuedScans() == queue })
+	return codes
+}
+
+func TestScanQueueFull(t *testing.T) {
+	p := &blockingPinger{release: make(chan struct{})}
+	s, _ := testServer(t, p, "", false)
+	codes := fillScanSlots(t, s, p, maxQueuedScans)
+
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, httptest.NewRequest("GET", "/?target=10.0.0.99", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("full queue: status %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "busy with other scans") || !strings.Contains(body, `value="10.0.0.99"`) {
+		t.Errorf("full queue: page lacks the message or the target:\n%s", body)
+	}
+
+	close(p.release)
+	for range maxConcurrentScans + maxQueuedScans {
+		if code := <-codes; code != http.StatusOK {
+			t.Errorf("queued request: status %d", code)
+		}
+	}
+	if n := p.count(); n != maxConcurrentScans+maxQueuedScans {
+		t.Errorf("%d pings, want every queued scan to run", n)
+	}
+}
+
+func TestAbandonedWaitDoesNotScan(t *testing.T) {
+	p := &blockingPinger{release: make(chan struct{})}
+	s, _ := testServer(t, p, "", false)
+	codes := fillScanSlots(t, s, p, 0)
+	h := s.routes()
+
+	// One request waits for a scan slot, another for the scan of the same
+	// target that is already running. Both clients give up.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan *httptest.ResponseRecorder, 2)
+	for _, target := range []string{"10.0.0.99", "10.0.1.1"} {
+		go func() {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/?target="+target, nil).WithContext(ctx))
+			done <- rec
+		}()
+	}
+	waitFor(t, "a scan to queue", func() bool { return s.queuedScans() == 1 })
+	time.Sleep(10 * time.Millisecond) // let the second request reach the entry lock
+	cancel()
+	for range 2 {
+		select {
+		case rec := <-done:
+			if rec.Body.Len() != 0 {
+				t.Errorf("abandoned request wrote a page")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("abandoned request still waiting")
+		}
+	}
+	if n := s.queuedScans(); n != 0 {
+		t.Errorf("%d scans still queued", n)
+	}
+
+	close(p.release)
+	for range maxConcurrentScans {
+		<-codes
+	}
+	if slices.Contains(p.pinged, "10.0.0.99") {
+		t.Error("abandoned scan ran anyway")
+	}
+}
+
+func TestRefreshWhenBusy(t *testing.T) {
+	p := &blockingPinger{release: make(chan struct{}), free: map[string]bool{"10.0.0.99": true}}
+	s, now := testServer(t, p, "", false)
+	get(t, s.routes(), "/?target=10.0.0.99")
+	*now = now.Add(time.Minute)
+	codes := fillScanSlots(t, s, p, maxQueuedScans)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/refresh", strings.NewReader("target=10.0.0.99"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	s.routes().ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(body, "busy with other scans") {
+		t.Errorf("refresh when busy: status %d\n%s", rec.Code, body)
+	}
+	if !strings.Contains(body, "<h2>10.0.0.99") {
+		t.Errorf("refresh when busy: cached results not shown\n%s", body)
+	}
+
+	close(p.release)
+	for range maxConcurrentScans + maxQueuedScans {
+		<-codes
 	}
 }
