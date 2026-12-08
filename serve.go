@@ -33,9 +33,12 @@ type scanServer struct {
 	pinger Pinger
 	opts   Options // OnResult and Show must be nil: views filter cached results
 	file   string  // preset file; empty for none
-	ttl    time.Duration
-	logw   io.Writer
-	now    func() time.Time
+	// basePath is the URL prefix the page is served under: "" for the root,
+	// else e.g. "/ip-scan" (see cleanBasePath).
+	basePath string
+	ttl      time.Duration
+	logw     io.Writer
+	now      func() time.Time
 
 	mu     sync.Mutex
 	cache  map[string]*cacheEntry // by targetKey
@@ -191,13 +194,53 @@ func countAlive(results []Result) int {
 	return n
 }
 
+// cleanBasePath validates -base-path and returns it without a trailing
+// slash: "" for the root, else something like "/ip-scan" or "/tools/ip-scan".
+func cleanBasePath(p string) (string, error) {
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("-base-path must start with /, got %q", p)
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("-base-path %q has an empty, . or .. segment", p)
+		}
+		for _, r := range seg {
+			ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._~", r)
+			if !ok {
+				return "", fmt.Errorf("-base-path %q may only contain letters, digits, - . _ ~ and /", p)
+			}
+		}
+	}
+	return p, nil
+}
+
+// routes serves the page under s.basePath. Page links and redirects are
+// relative, so they need no change; only the routes and the redirect from
+// the path without a trailing slash know the base path.
 func (s *scanServer) routes() http.Handler {
+	b := s.basePath
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", s.handlePage)
-	mux.HandleFunc("POST /refresh", s.handleRefresh)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintln(w, "ok")
-	})
+	mux.HandleFunc("GET "+b+"/{$}", s.handlePage)
+	mux.HandleFunc("POST "+b+"/refresh", s.handleRefresh)
+	health := func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") }
+	mux.HandleFunc("GET "+b+"/healthz", health)
+	if b != "" {
+		// Container health checks that call the server directly keep working.
+		mux.HandleFunc("GET /healthz", health)
+		// "/ip-scan" must become "/ip-scan/", or the page's relative links
+		// would resolve against "/".
+		mux.HandleFunc("GET "+b, func(w http.ResponseWriter, r *http.Request) {
+			target := b + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+		})
+	}
 	return mux
 }
 
@@ -389,9 +432,9 @@ func serve(ctx context.Context, addr string, s *scanServer) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	if s.file != "" {
-		fmt.Fprintf(s.logw, "ip-scan: serving on %s with subnets from %s\n", addr, s.file)
+		fmt.Fprintf(s.logw, "ip-scan: serving on %s at %s/ with subnets from %s\n", addr, s.basePath, s.file)
 	} else {
-		fmt.Fprintf(s.logw, "ip-scan: serving on %s\n", addr)
+		fmt.Fprintf(s.logw, "ip-scan: serving on %s at %s/\n", addr, s.basePath)
 	}
 
 	select {

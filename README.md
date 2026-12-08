@@ -101,6 +101,7 @@ Options may appear before or after the target. `--` ends the options.
 | `-version`         |         | Print the version and exit. |
 | `-serve`           | off     | Run the [web server](#web-server) instead of scanning a target. |
 | `-listen ADDR`     | `:8080` | Address for `-serve` to listen on. |
+| `-base-path PATH`  | `/`     | URL path for `-serve` to serve the page under, such as `/ip-scan`. See [Base path](#base-path). |
 | `-file FILE`       |         | File of saved targets suggested on the web page. Needs `-serve`. |
 | `-cache-ttl D`     | 15m     | How long `-serve` reuses a target's results (`30m`, `1h`). `0` scans on every page load. |
 
@@ -154,7 +155,21 @@ Each line of the file is a target, optionally followed by a comma and a comment 
 - **Scans:** a scan runs while the page loads, so a /24 takes a few seconds. People who load the same target at the same time share one scan, and at most 4 targets are scanned at once. Up to 16 more scans wait for a free slot; beyond that the page says the server is busy (HTTP 503 with `Retry-After`). A request that is still waiting when its browser gives up is dropped without scanning, but a scan that has started always finishes and fills the cache.
 - **Access:** the server has no login of its own, and anyone who can reach it can map the private networks it can reach. Put it behind an authenticating reverse proxy such as [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/), or keep it on a trusted network.
 - **Other options:** `-count`, `-timeout`, `-concurrency` and `-no-dns` apply to the server's scans. `-alive` and `-dead` do not; use the links on the page instead.
-- **Other endpoints:** `GET /healthz` returns `ok` for liveness checks. Links and redirects are relative, so the server also works behind a reverse proxy under a sub-path.
+- **Other endpoints:** `GET /healthz` returns `ok` for liveness checks.
+
+### Base path
+
+By default the page is served at `/`. To serve it under another path, for example behind a reverse proxy that forwards `https://tools.example.com/ip-scan/` to the server without removing `/ip-scan`, use `-base-path`:
+
+```sh
+ip-scan -serve -file subnets.txt -base-path /ip-scan
+```
+
+The page is then at `http://localhost:8080/ip-scan/`. `/ip-scan` without the trailing slash redirects there, and everything else outside `/ip-scan/` returns 404. The health check answers at both `/ip-scan/healthz` and `/healthz`, so a health check that calls the server directly works either way.
+
+The path may contain letters, digits, `-`, `.`, `_`, `~` and `/`.
+
+If your proxy removes the prefix before forwarding, you don't need `-base-path`: the page's links and redirects are relative, so it works under any prefix as long as the address ends with a slash.
 
 ## Container
 

@@ -495,3 +495,96 @@ func TestRefreshWhenBusy(t *testing.T) {
 		<-codes
 	}
 }
+
+func TestCleanBasePath(t *testing.T) {
+	tests := []struct {
+		in, want string
+		wantErr  bool
+	}{
+		{"", "", false},
+		{"/", "", false},
+		{"/ip-scan", "/ip-scan", false},
+		{"/ip-scan/", "/ip-scan", false},
+		{"/tools/ip-scan_v2.1~x", "/tools/ip-scan_v2.1~x", false},
+		{"ip-scan", "", true},
+		{"/a//b", "", true},
+		{"/a/../b", "", true},
+		{"/{x}", "", true},
+		{"/with space", "", true},
+	}
+	for _, tt := range tests {
+		got, err := cleanBasePath(tt.in)
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("cleanBasePath(%q) = %q, %v; want %q, error %v", tt.in, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestBasePath(t *testing.T) {
+	s, now := testServer(t, &countingPinger{}, "", false)
+	s.basePath = "/tools/ip-scan"
+	ts := httptest.NewServer(s.routes())
+	defer ts.Close()
+	client := ts.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	tests := []struct {
+		method, path, body string
+		status             int
+		location           string
+	}{
+		{"GET", "/tools/ip-scan/", "", 200, ""},
+		{"GET", "/tools/ip-scan/?target=10.0.0.1&show=alive", "", 200, ""},
+		{"GET", "/tools/ip-scan", "", 301, "/tools/ip-scan/"},
+		{"GET", "/tools/ip-scan?target=10.0.0.1", "", 301, "/tools/ip-scan/?target=10.0.0.1"},
+		{"GET", "/tools/ip-scan/healthz", "", 200, ""},
+		{"GET", "/healthz", "", 200, ""},
+		{"POST", "/tools/ip-scan/refresh", "target=10.0.0.1", 303, "./?target=10.0.0.1"},
+		{"GET", "/", "", 404, ""},
+		{"GET", "/?target=10.0.0.1", "", 404, ""},
+		{"POST", "/refresh", "target=10.0.0.1", 404, ""},
+		{"GET", "/tools/ip-scanx/", "", 404, ""},
+	}
+	for _, tt := range tests {
+		*now = now.Add(time.Minute) // so each refresh rescans
+		req, _ := http.NewRequest(tt.method, ts.URL+tt.path, strings.NewReader(tt.body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tt.status || resp.Header.Get("Location") != tt.location {
+			t.Errorf("%s %s: status %d, Location %q; want %d, %q", tt.method, tt.path, resp.StatusCode, resp.Header.Get("Location"), tt.status, tt.location)
+		}
+	}
+
+	// The page's own links stay relative, so they resolve under the base path.
+	resp, err := client.Get(ts.URL + "/tools/ip-scan/?target=10.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{`action="./"`, `action="refresh"`, `href="./?show=alive&amp;target=10.0.0.1"`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("page missing relative link %q", want)
+		}
+	}
+	if strings.Contains(string(body), `href="/`) || strings.Contains(string(body), `action="/`) {
+		t.Error("page contains an absolute link")
+	}
+}
+
+func TestRunBasePathErrors(t *testing.T) {
+	for want, args := range map[string][]string{
+		"must start with /":       {"-serve", "-base-path", "ip-scan"},
+		"may only contain":        {"-serve", "-base-path", "/ip scan"},
+		"-base-path needs -serve": {"-base-path", "/ip-scan", "10.0.0.1"},
+	} {
+		var errOut bytes.Buffer
+		if code := run(context.Background(), args, io.Discard, &errOut, &fakePinger{}); code != 2 || !strings.Contains(errOut.String(), want) {
+			t.Errorf("%q: exit %d, stderr %q; want 2 and %q", args, code, errOut.String(), want)
+		}
+	}
+}

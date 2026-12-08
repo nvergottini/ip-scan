@@ -67,6 +67,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	serveMode := fs.Bool("serve", false, "run a web server instead of scanning TARGET")
 	listen := fs.String("listen", ":8080", "`address` for -serve to listen on")
+	basePath := fs.String("base-path", "/", "URL `path` for -serve to serve the page under, e.g. /ip-scan (for a reverse proxy that does not strip the prefix)")
 	file := fs.String("file", "", "`file` of saved targets suggested on the -serve page, one per line with an optional \", comment\"")
 	cacheTTL := fs.Duration("cache-ttl", 15*time.Minute, "how long -serve reuses a target's results; 0 scans on every page load")
 
@@ -92,6 +93,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 		return usageErr("-alive and -dead do not apply to -serve; the web page has its own filter")
 	case !*serveMode && *file != "":
 		return usageErr("-file needs -serve")
+	case !*serveMode && *basePath != "/":
+		return usageErr("-base-path needs -serve")
 	case !*serveMode && len(pos) != 1:
 		fs.Usage()
 		return 2
@@ -105,6 +108,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 		return usageErr("-concurrency must be at least 1")
 	case *onlyAlive && *onlyDead:
 		return usageErr("-alive and -dead cannot be used together")
+	}
+	base, err := cleanBasePath(*basePath)
+	if err != nil {
+		return usageErr("%v", err)
 	}
 	var addrs []netip.Addr
 	if *serveMode {
@@ -134,6 +141,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, p Pinger)
 	}
 	if *serveMode {
 		s := newScanServer(p, opts, *file, *cacheTTL, stderr)
+		s.basePath = base
 		if err := serve(ctx, *listen, s); err != nil {
 			fmt.Fprintf(stderr, "ip-scan: %v\n", err)
 			return 1
