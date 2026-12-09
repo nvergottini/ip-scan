@@ -14,7 +14,7 @@ alive   192.168.1.42
 
 ## Install
 
-Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program, this README and `subnets.sample.txt`. Verify downloads against the release's `checksums.txt`:
+Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program, this README, `subnets.sample.txt` and the `LICENSE`. Verify downloads against the release's `checksums.txt`:
 
 ```sh
 sha256sum -c --ignore-missing ip-scan_*_checksums.txt
@@ -214,3 +214,7 @@ go vet ./... && gofmt -l . # lint
 ```
 
 Most tests use a fake pinger and resolver, so they need no network access. One test pings 127.0.0.1 for real and is skipped where ICMP sockets are not permitted.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
