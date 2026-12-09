@@ -14,7 +14,7 @@ alive   192.168.1.42
 
 ## Install
 
-Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program, this README, `subnets.sample.txt` and the `LICENSE`. Verify downloads against the release's `checksums.txt`:
+Download an archive for your platform from the [releases page](../../releases) (Linux, macOS and Windows; amd64 and arm64). Each archive contains the `ip-scan` program, this README, `LICENSE`, `THIRD_PARTY_NOTICES.txt` (licenses of the Go standard library and modules compiled in) and `subnets.sample.txt`. Verify downloads against the release's `checksums.txt`:
 
 ```sh
 sha256sum -c --ignore-missing ip-scan_*_checksums.txt
