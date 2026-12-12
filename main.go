@@ -32,6 +32,9 @@ private (RFC 1918: 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16):
                               are that network's network or broadcast
   192.168.1.10-192.168.1.50   range
   192.168.1.10-50             range by last octet
+  10.10.*.1                   last octet 1 in every third octet (10.10.0.1,
+                              10.10.1.1, ... 10.10.255.1)
+  10.10.1-100.1               last octet 1 in third octets 1 to 100
 
 With -serve, ip-scan runs a web server instead: a page with a field for
 scanning any TARGET that, with -file, also suggests saved targets. Each

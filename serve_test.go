@@ -588,3 +588,39 @@ func TestRunBasePathErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetKey(t *testing.T) {
+	key := func(target string) string {
+		t.Helper()
+		addrs, err := parseTargets(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return targetKey(addrs)
+	}
+	if a, b := key("10.0.0.0/30"), key("10.0.0.1-2"); a != b || a != "10.0.0.1-10.0.0.2" {
+		t.Errorf("same addresses, different keys: %q, %q", a, b)
+	}
+	// A target with gaps lists its addresses, so it cannot share a key with
+	// the range between its ends.
+	if k := key("10.0.1-2.5"); k != "10.0.1.5,10.0.2.5" {
+		t.Errorf("10.0.1-2.5: key %q", k)
+	}
+	if k := key("10.0.1-2.255"); k != "10.0.1.255,10.0.2.255" {
+		t.Errorf("10.0.1-2.255: key %q", k)
+	}
+}
+
+func TestPageThirdOctetTarget(t *testing.T) {
+	p := &countingPinger{alive: map[string]bool{"10.0.2.1": true}}
+	s, _ := testServer(t, p, writeFile(t, "10.0.1-3.1, Site gateways\n"), false)
+	code, body := get(t, s.routes(), "/?target=10.0.1-3.1")
+	if code != 200 || p.calls.Load() != 3 {
+		t.Fatalf("status %d, %d pings", code, p.calls.Load())
+	}
+	for _, want := range []string{"Site gateways", "<td>10.0.1.1</td>", "<td>10.0.2.1</td>", "<td>10.0.3.1</td>", "1 alive, 2 dead"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+}

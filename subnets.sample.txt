@@ -12,3 +12,4 @@
 10.0.10.1-50, Lab servers
 172.16.0.0/26
 10.1.1.0/22, Warehouse (one /24 of a /22)
+10.20.*.1, Gateway of each site

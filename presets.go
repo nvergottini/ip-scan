@@ -45,8 +45,16 @@ func readPresets(path string) ([]preset, error) {
 
 // targetKey identifies the addresses a target covers, so that different ways
 // of writing the same target ("192.168.1.0/24" and "192.168.1.1-254") share
-// cached results. Targets are always contiguous, so the first and last
-// addresses are enough.
+// cached results. For a contiguous target the first and last addresses are
+// enough; others (such as 10.10.*.1) list every address.
 func targetKey(addrs []netip.Addr) string {
-	return addrs[0].String() + "-" + addrs[len(addrs)-1].String()
+	first, last := addrs[0], addrs[len(addrs)-1]
+	if toUint(last)-toUint(first) == uint32(len(addrs)-1) {
+		return first.String() + "-" + last.String()
+	}
+	keys := make([]string, len(addrs))
+	for i, a := range addrs {
+		keys[i] = a.String()
+	}
+	return strings.Join(keys, ",")
 }

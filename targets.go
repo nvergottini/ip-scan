@@ -20,18 +20,23 @@ const maxAddresses = 256
 //	192.168.1.0/22            the /24 holding the address, in a larger network
 //	192.168.1.10-192.168.1.50 range of full addresses
 //	192.168.1.10-50           range by last octet
+//	10.10.*.1                 one last octet in every third octet (0-255)
+//	10.10.1-100.1             one last octet in a range of third octets
 //
 // For subnets of /30 and larger the network and broadcast addresses are
 // left out; /31 and /32 keep every address. A prefix shorter than /24 gives
 // the size of the network the address belongs to: only the /24 holding the
 // address is scanned, and only that network's own network and broadcast
 // addresses are left out, so x.x.x.0 and x.x.x.255 are scanned when they are
-// ordinary hosts. Every address must be private (RFC 1918).
+// ordinary hosts. The third-octet forms scan exactly the addresses they
+// name, .0 and .255 included. Every address must be private (RFC 1918).
 func parseTargets(s string) ([]netip.Addr, error) {
 	s = strings.TrimSpace(s)
 	var addrs []netip.Addr
 	var err error
 	switch {
+	case isThirdOctetForm(s):
+		addrs, err = parseThirdOctet(s)
 	case strings.Contains(s, "/"):
 		addrs, err = parseCIDR(s)
 	case strings.Contains(s, "-"):
@@ -141,6 +146,53 @@ func parseRange(s string) ([]netip.Addr, error) {
 		return nil, fmt.Errorf("range %q has %d addresses; the maximum is %d (a /24)", s, last-first+1, maxAddresses)
 	}
 	return expand(first, last), nil
+}
+
+// isThirdOctetForm reports whether s has four octets with a wildcard or a
+// range in the third, such as 10.10.*.1 or 10.10.1-100.1. An ordinary range
+// (10.0.0.1-50 or 10.0.0.1-10.0.0.50) never has one there.
+func isThirdOctetForm(s string) bool {
+	parts := strings.Split(s, ".")
+	return len(parts) == 4 && (parts[2] == "*" || strings.Contains(parts[2], "-"))
+}
+
+// parseThirdOctet expands 10.10.*.1 (third octet 0 to 255) or 10.10.1-100.1
+// into one address per third octet, keeping the last octet fixed.
+func parseThirdOctet(s string) ([]netip.Addr, error) {
+	parts := strings.Split(s, ".")
+	base, err := netip.ParseAddr(parts[0] + "." + parts[1] + ".0." + parts[3])
+	if err != nil || !base.Is4() {
+		return nil, fmt.Errorf("invalid target %q", s)
+	}
+	lo, hi := 0, 255
+	if parts[2] != "*" {
+		a, b, _ := strings.Cut(parts[2], "-")
+		var errA, errB error
+		lo, errA = octet(a)
+		hi, errB = octet(b)
+		if errA != nil || errB != nil {
+			return nil, fmt.Errorf("invalid third-octet range %q in %q", parts[2], s)
+		}
+		if hi < lo {
+			return nil, fmt.Errorf("invalid range %q: end is before start", s)
+		}
+	}
+	b := base.As4()
+	addrs := make([]netip.Addr, 0, hi-lo+1)
+	for n := lo; n <= hi; n++ {
+		b[2] = byte(n)
+		addrs = append(addrs, netip.AddrFrom4(b))
+	}
+	return addrs, nil
+}
+
+// octet parses one decimal octet, with the same rules as an address.
+func octet(s string) (int, error) {
+	a, err := netip.ParseAddr("0.0.0." + strings.TrimSpace(s))
+	if err != nil || !a.Is4() {
+		return 0, fmt.Errorf("invalid octet %q", s)
+	}
+	return int(a.As4()[3]), nil
 }
 
 func parseIPv4(s string) (netip.Addr, error) {
