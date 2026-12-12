@@ -9,6 +9,8 @@ type pageData struct {
 	Input     string   // target field value: kept only when it was rejected
 	Error     string   // the target was rejected
 	Report    *report  // nil until a valid target is given
+	DNSChoice bool     // offer "Skip DNS lookups" (false with -no-dns)
+	NoDNS     bool     // the box is ticked
 }
 
 // report is one target's scan results.
@@ -16,6 +18,7 @@ type report struct {
 	Target, Comment    string
 	Show               string // showAll, showAlive or showDead
 	ShowFQDN           bool   // false with -no-dns
+	NoDNS              bool   // scanned without reverse DNS; the FQDN column stays, empty
 	Scanned, Took      string
 	CachedUntil        string // empty if caching is off
 	Total, Alive, Dead int
@@ -61,6 +64,8 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
   h2 .comment { font-weight: normal; color: var(--muted); }
   form.scan { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin: 0; }
   form.scan label { width: 100%; font-size: 0.85rem; color: var(--muted); }
+  form.scan label.check { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; color: var(--fg); cursor: pointer; }
+  form.scan label.check input { width: auto; margin: 0; }
   input { font: inherit; padding: 0.35rem 0.5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); }
   input { width: 22rem; max-width: 100%; box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -118,6 +123,9 @@ var pageTmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
 {{- end}}
 </div>
 <button type="submit">Scan</button>
+{{- if .DNSChoice}}
+<label class="check"><input type="checkbox" name="dns" value="off"{{if .NoDNS}} checked{{end}}>Skip DNS lookups</label>
+{{- end}}
 </form>
 {{- if .Presets}}
 {{- /* A combo box (the ARIA "editable combobox with list autocomplete"
@@ -215,10 +223,11 @@ list and button stay hidden and the field works on its own. */}}
 <form class="refresh" method="post" action="refresh" onsubmit="{{$.ScanningJS}}">
 <input type="hidden" name="target" value="{{.Target}}">
 {{- with .Show}}<input type="hidden" name="show" value="{{.}}">{{end}}
+{{- if .NoDNS}}<input type="hidden" name="dns" value="off">{{end}}
 <button type="submit">Refresh</button>
 </form>
 </div>
-<p class="meta">Scanned {{.Scanned}} in {{.Took}} · {{.Total}} addresses: {{.Alive}} alive, {{.Dead}} dead{{with .CachedUntil}} · cached until {{.}}{{end}}</p>
+<p class="meta">Scanned {{.Scanned}} in {{.Took}} · {{.Total}} addresses: {{.Alive}} alive, {{.Dead}} dead{{if .NoDNS}} · DNS lookups skipped{{end}}{{with .CachedUntil}} · cached until {{.}}{{end}}</p>
 <table>
 <thead><tr><th class="dot"><span class="sr">Indicator</span></th><th>Status</th><th>IP address</th>{{if .ShowFQDN}}<th>FQDN</th>{{end}}</tr></thead>
 <tbody>

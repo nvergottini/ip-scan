@@ -624,3 +624,68 @@ func TestPageThirdOctetTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestPageSkipDNS(t *testing.T) {
+	p := &countingPinger{alive: map[string]bool{"10.0.0.1": true}}
+	s, now := testServer(t, p, "", false)
+	res := &countingResolver{}
+	s.opts.Resolver = res
+	h := s.routes()
+
+	_, body := get(t, h, "/?target=10.0.0.1")
+	if !strings.Contains(body, "host.example") || len(res.lookup) != 1 {
+		t.Fatalf("with DNS: %d lookups, page lacks the name", len(res.lookup))
+	}
+	if !strings.Contains(body, `<input type="checkbox" name="dns" value="off">`) {
+		t.Error("checkbox missing or ticked")
+	}
+
+	// The same target without DNS is scanned again, keeps the FQDN column
+	// empty, and carries the choice in its links and refresh form.
+	code, body := get(t, h, "/?target=10.0.0.1&show=alive&dns=off")
+	if code != 200 || p.calls.Load() != 2 || len(res.lookup) != 1 {
+		t.Fatalf("without DNS: status %d, %d pings, %d lookups", code, p.calls.Load(), len(res.lookup))
+	}
+	for _, want := range []string{
+		`value="off" checked>`, "<th>FQDN</th>", "<td>10.0.0.1</td><td></td>", "DNS lookups skipped",
+		`href="./?dns=off&amp;target=10.0.0.1"`, `href="./?dns=off&amp;show=dead&amp;target=10.0.0.1"`,
+		`<input type="hidden" name="dns" value="off">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("without DNS: page lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "host.example") {
+		t.Error("without DNS: cached name shown")
+	}
+
+	// Both results stay cached.
+	get(t, h, "/?target=10.0.0.1")
+	get(t, h, "/?target=10.0.0.1&dns=off")
+	if p.calls.Load() != 2 {
+		t.Errorf("%d pings, want both modes cached", p.calls.Load())
+	}
+
+	// A refresh without DNS rescans only that mode and returns to it.
+	*now = now.Add(time.Minute)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/refresh", strings.NewReader("target=10.0.0.1&dns=off"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(rec, req)
+	if loc := rec.Header().Get("Location"); rec.Code != http.StatusSeeOther || loc != "./?dns=off&target=10.0.0.1" {
+		t.Errorf("refresh: status %d, Location %q", rec.Code, loc)
+	}
+	if p.calls.Load() != 3 || len(res.lookup) != 1 {
+		t.Errorf("refresh: %d pings, %d lookups", p.calls.Load(), len(res.lookup))
+	}
+}
+
+func TestPageNoDNSServer(t *testing.T) {
+	s, _ := testServer(t, &countingPinger{}, "", false) // as with -no-dns
+	_, body := get(t, s.routes(), "/?target=10.0.0.1&dns=off")
+	for _, unwanted := range []string{`type="checkbox"`, "<th>FQDN</th>", "DNS lookups skipped", "dns=off"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("-no-dns server page has %q", unwanted)
+		}
+	}
+}

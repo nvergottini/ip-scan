@@ -95,12 +95,20 @@ type snapshot struct {
 // With force it scans again, unless another request finished a scan of the
 // same target after this one arrived (two people pressing "Refresh" at once).
 //
+// With noDNS the scan skips reverse DNS. Results with and without DNS are
+// cached separately, so a refresh in one mode never shows the other's.
+//
 // It returns errBusy when a scan is needed but the queue is full, and ctx's
 // error when the client goes away before the scan starts. Once started, a
 // scan runs to the end regardless.
-func (s *scanServer) current(ctx context.Context, target string, addrs []netip.Addr, force bool) (*snapshot, error) {
+func (s *scanServer) current(ctx context.Context, target string, addrs []netip.Addr, noDNS, force bool) (*snapshot, error) {
 	arrived := s.now()
 	key := targetKey(addrs)
+	opts := s.opts
+	if noDNS {
+		key += " nodns"
+		opts.Resolver = nil
+	}
 
 	s.mu.Lock()
 	s.evictLocked(arrived)
@@ -131,10 +139,14 @@ func (s *scanServer) current(ctx context.Context, target string, addrs []netip.A
 	// Not tied to the request: if the browser gives up, the scan still
 	// finishes and fills the cache for the next request.
 	start := s.now()
-	results := scan(context.WithoutCancel(ctx), s.pinger, addrs, s.opts)
+	results := scan(context.WithoutCancel(ctx), s.pinger, addrs, opts)
 	e.snap = &snapshot{results: results, scanned: start, took: s.now().Sub(start)}
-	fmt.Fprintf(s.logw, "ip-scan: scanned %s (%d addresses, %d alive) in %s\n",
-		target, len(results), countAlive(results), e.snap.took.Round(100*time.Millisecond))
+	var how string
+	if noDNS {
+		how = " without DNS"
+	}
+	fmt.Fprintf(s.logw, "ip-scan: scanned %s%s (%d addresses, %d alive) in %s\n",
+		target, how, len(results), countAlive(results), e.snap.took.Round(100*time.Millisecond))
 	return e.snap, nil
 }
 
@@ -259,15 +271,18 @@ func parseShow(s string) string {
 	return showAll
 }
 
-// pageURL is the page address for a target and filter, relative so it also
-// works behind a reverse proxy under a sub-path.
-func pageURL(target, show string) string {
+// pageURL is the page address for a target, filter and DNS choice, relative
+// so it also works behind a reverse proxy under a sub-path.
+func pageURL(target, show string, noDNS bool) string {
 	q := url.Values{}
 	if target != "" {
 		q.Set("target", target)
 	}
 	if show != showAll {
 		q.Set("show", show)
+	}
+	if noDNS {
+		q.Set("dns", "off")
 	}
 	if e := q.Encode(); e != "" {
 		return "./?" + e
@@ -277,16 +292,23 @@ func pageURL(target, show string) string {
 
 func (s *scanServer) handlePage(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page, status, ok := s.pageFor(r.Context(), strings.TrimSpace(q.Get("target")), parseShow(q.Get("show")))
+	target, show := strings.TrimSpace(q.Get("target")), parseShow(q.Get("show"))
+	page, status, ok := s.pageFor(r.Context(), target, show, s.noDNS(q.Get("dns")))
 	if ok {
 		s.writePage(w, page, status)
 	}
 }
 
+// noDNS reports whether the "dns" form value asks to skip reverse DNS. The
+// choice only exists when the server does DNS lookups at all (no -no-dns).
+func (s *scanServer) noDNS(v string) bool {
+	return s.opts.Resolver != nil && v == "off"
+}
+
 // pageFor builds the page for target, scanning it if the cache has no fresh
 // results. It returns false if the client went away while waiting.
-func (s *scanServer) pageFor(ctx context.Context, target, show string) (pageData, int, bool) {
-	var page pageData
+func (s *scanServer) pageFor(ctx context.Context, target, show string, noDNS bool) (pageData, int, bool) {
+	page := pageData{DNSChoice: s.opts.Resolver != nil, NoDNS: noDNS}
 	var presets []preset
 	if s.file != "" {
 		var err error
@@ -321,10 +343,10 @@ func (s *scanServer) pageFor(ctx context.Context, target, show string) (pageData
 	}
 
 	if addrs != nil {
-		snap, err := s.current(ctx, target, addrs, false)
+		snap, err := s.current(ctx, target, addrs, noDNS, false)
 		switch {
 		case err == nil:
-			page.Report = s.report(target, selected, show, snap)
+			page.Report = s.report(target, selected, show, noDNS, snap)
 		case errors.Is(err, errBusy):
 			page.Error = busyMessage
 			page.Input = target
@@ -354,11 +376,12 @@ func (s *scanServer) writePage(w http.ResponseWriter, page pageData, status int)
 	w.Write(buf.Bytes())
 }
 
-func (s *scanServer) report(target string, p *preset, show string, snap *snapshot) *report {
+func (s *scanServer) report(target string, p *preset, show string, noDNS bool, snap *snapshot) *report {
 	rep := &report{
 		Target:   target,
 		Show:     show,
-		ShowFQDN: s.opts.Resolver != nil,
+		ShowFQDN: s.opts.Resolver != nil, // kept, empty, when this page skips DNS
+		NoDNS:    noDNS,
 		Scanned:  snap.scanned.UTC().Format("2006-01-02 15:04:05 MST"),
 		Took:     snap.took.Round(100 * time.Millisecond).String(),
 		Total:    len(snap.results),
@@ -376,7 +399,7 @@ func (s *scanServer) report(target string, p *preset, show string, snap *snapsho
 		n           int
 	}{{showAll, "All", rep.Total}, {showAlive, "Alive", rep.Alive}, {showDead, "Dead", rep.Dead}} {
 		rep.Nav = append(rep.Nav, navLink{
-			Label: f.label, Count: f.n, URL: pageURL(rep.Target, f.show), Active: f.show == show,
+			Label: f.label, Count: f.n, URL: pageURL(rep.Target, f.show, noDNS), Active: f.show == show,
 		})
 	}
 	for _, r := range snap.results {
@@ -397,14 +420,15 @@ func (s *scanServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	target := strings.TrimSpace(r.PostForm.Get("target"))
 	show := parseShow(r.PostForm.Get("show"))
+	noDNS := s.noDNS(r.PostForm.Get("dns"))
 	addrs, err := parseTargets(target)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	switch _, err := s.current(r.Context(), target, addrs, true); {
+	switch _, err := s.current(r.Context(), target, addrs, noDNS, true); {
 	case errors.Is(err, errBusy):
-		page, status, ok := s.pageFor(r.Context(), target, show)
+		page, status, ok := s.pageFor(r.Context(), target, show, noDNS)
 		if !ok {
 			return
 		}
@@ -416,7 +440,7 @@ func (s *scanServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		return // the client went away
 	}
-	w.Header().Set("Location", pageURL(target, show))
+	w.Header().Set("Location", pageURL(target, show, noDNS))
 	w.WriteHeader(http.StatusSeeOther)
 }
 

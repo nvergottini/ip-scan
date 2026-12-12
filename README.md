@@ -142,6 +142,7 @@ This serves a page on port 8080 (change it with `-listen`). The page has:
   - Typing filters the list by subnet or comment.
   - Picking a saved target (click, or arrow keys and Enter) scans it right away. A typed target is scanned when you press Enter or **Scan**.
   - Without JavaScript, the field works on its own and the list is not shown.
+- A **Skip DNS lookups** checkbox under the field, for a faster scan without names. The FQDN column stays, empty, and the summary says DNS lookups were skipped. The choice is kept in the page address, its links and **Refresh**. Results with and without DNS are cached separately. When the server runs with `-no-dns`, the checkbox is not shown and the FQDN column is left out.
 - The results, laid out like the terminal output: a green or red dot per row, with dead rows in gray. Links above the table show all, only alive, or only dead addresses, with counts.
 - A **Refresh** button that scans the target again.
 
